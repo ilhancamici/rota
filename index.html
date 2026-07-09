@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rota</title>
+<link rel="icon" href="data:,">
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; background: #F2F4EF; }
+  #root { min-height: 100vh; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+/* window.storage'ı localStorage üzerinden taklit eder — böylece uygulama kodu değişmeden çalışır */
+window.storage = {
+  async get(key) {
+    const raw = localStorage.getItem(key);
+    if (raw === null) throw new Error("not found");
+    return { key, value: raw, shared: false };
+  },
+  async set(key, value) {
+    localStorage.setItem(key, value);
+    return { key, value, shared: false };
+  },
+  async delete(key) {
+    localStorage.removeItem(key);
+    return { key, deleted: true, shared: false };
+  },
+  async list(prefix) {
+    const keys = Object.keys(localStorage).filter(k => !prefix || k.startsWith(prefix));
+    return { keys, prefix, shared: false };
+  }
+};
+</script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo } = React;
+
+
+/* ================= Sabitler ================= */
+
+const AREAS = {
+  meditopia: { label: "Meditopia", color: "#0E7C7B", soft: "#E3F1F0" },
+  degastus: { label: "Degastus", color: "#C0722A", soft: "#F7ECDF" },
+  kisisel: { label: "Kişisel", color: "#7A4E8C", soft: "#F0E7F4" },
+};
+const AREA_ORDER = ["meditopia", "degastus", "kisisel"];
+
+const EFFORTS = {
+  1: { label: "Hafif", dots: "●" },
+  2: { label: "Orta", dots: "●●" },
+  3: { label: "Ağır", dots: "●●●" },
+};
+
+const LIB_TYPES = {
+  kitap: "📖 Kitap",
+  makale: "📰 Makale",
+  video: "▶️ Video",
+  dizi: "📺 Dizi / Film",
+};
+
+const STORAGE_KEY = "rota-state-v1";
+
+/* ================= Yardımcılar ================= */
+
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const daysSince = (iso) => {
+  if (!iso) return 0;
+  const d = new Date(iso.slice(0, 10));
+  const t = new Date(todayStr());
+  return Math.max(0, Math.round((t - d) / 86400000));
+};
+
+function seedState() {
+  const g1 = uid(), g2 = uid(), g3 = uid();
+  return {
+    capacity: 8,
+    goals: [
+      { id: g1, area: "kisisel", title: "LinkedIn'de düzenli yazmak", archived: false },
+      { id: g2, area: "kisisel", title: "Okuma alışkanlığı kurmak", archived: false },
+      { id: g3, area: "degastus", title: "Sıradaki Degastus etkinliği", archived: false },
+    ],
+    tasks: [
+      {
+        id: uid(), goalId: g1, area: "kisisel",
+        title: "Bu haftanın yazı konusunu belirle",
+        effort: 1, status: "backlog",
+        createdAt: todayStr(), updatedAt: todayStr(), todayDate: null,
+      },
+    ],
+    library: [],
+  };
+}
+
+/* ================= Küçük Bileşenler ================= */
+
+function AreaDot({ area, size = 8 }) {
+  return (
+    <span
+      style={{
+        display: "inline-block", width: size, height: size, borderRadius: "50%",
+        background: AREAS[area]?.color || "#999", flexShrink: 0,
+      }}
+    />
+  );
+}
+
+function EffortChip({ effort }) {
+  return (
+    <span className="rt-effort" title={EFFORTS[effort].label + " iş"}>
+      {EFFORTS[effort].dots}
+    </span>
+  );
+}
+
+function LoadMeter({ load, capacity, heaviest, onDefer }) {
+  const pct = Math.min(100, Math.round((load / capacity) * 100));
+  let tone = "calm", msg = "Bugün alan var — dengeli bir gün.";
+  if (load === 0) { msg = "Gün henüz boş. Rotadan bir adım seç."; }
+  else if (pct > 100 - 0.001 && load > capacity) { tone = "over"; msg = "Aşırı yük. Bir şeyi bilinçli olarak yarına bırakmak, bırakmamaktan iyidir."; }
+  else if (pct >= 80) { tone = "full"; msg = "Dolu ama yönetilebilir. Yeni iş almadan önce iki kez düşün."; }
+  else if (pct >= 45) { tone = "mid"; msg = "İyi bir tempo. Zihnine nefes alacak boşluk bırak."; }
+  return (
+    <div className="rt-meter">
+      <div className="rt-meter-top">
+        <span className="rt-meter-label">Zihinsel yük</span>
+        <span className={"rt-meter-num rt-tone-" + tone}>{load} / {capacity} puan</span>
+      </div>
+      <div className="rt-meter-bar">
+        <div className={"rt-meter-fill rt-fill-" + tone} style={{ width: pct + "%" }} />
+      </div>
+      <div className="rt-meter-msg">{msg}</div>
+      {load > capacity && heaviest && (
+        <button className="rt-defer-suggest" onClick={() => onDefer(heaviest.id)}>
+          En ağırı: “{heaviest.title}” → yarına bırak
+        </button>
+      )}
+    </div>
+  );
+}
+
+/* ================= Ana Uygulama ================= */
+
+function Rota() {
+  const [state, setState] = useState(null);
+  const [tab, setTab] = useState("bugun");
+  const [expandedGoal, setExpandedGoal] = useState(null);
+  const [showDone, setShowDone] = useState(false);
+
+  /* --- yükle --- */
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get(STORAGE_KEY);
+        setState(JSON.parse(res.value));
+      } catch {
+        setState(seedState());
+      }
+    })();
+  }, []);
+
+  /* --- kaydet --- */
+  useEffect(() => {
+    if (!state) return;
+    (async () => {
+      try { await window.storage.set(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    })();
+  }, [state]);
+
+  const patch = (fn) => setState((s) => fn(structuredClone(s)));
+
+  /* --- yedekle / geri yükle --- */
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `rota-yedek-${todayStr()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const importData = (file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(reader.result);
+        if (!parsed || !Array.isArray(parsed.tasks) || !Array.isArray(parsed.goals)) {
+          throw new Error("geçersiz format");
+        }
+        setState(parsed);
+      } catch {
+        alert("Bu dosya okunamadı. Rota'nın kendi yedek dosyası olduğundan emin ol.");
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  /* --- görev eylemleri --- */
+  const addTask = (title, { goalId = null, area = "kisisel", effort = 2, toToday = false } = {}) => {
+    if (!title.trim()) return;
+    patch((s) => {
+      s.tasks.push({
+        id: uid(), goalId, area, title: title.trim(), effort,
+        status: toToday ? "today" : "backlog",
+        createdAt: todayStr(), updatedAt: todayStr(),
+        todayDate: toToday ? todayStr() : null,
+      });
+      return s;
+    });
+  };
+
+  const setTask = (id, changes) =>
+    patch((s) => {
+      const t = s.tasks.find((x) => x.id === id);
+      if (t) Object.assign(t, changes, { updatedAt: todayStr() });
+      return s;
+    });
+
+  const act = {
+    toToday: (id) => setTask(id, { status: "today", todayDate: todayStr() }),
+    start: (id) => setTask(id, { status: "doing", todayDate: todayStr(), startedAt: todayStr() }),
+    done: (id) => setTask(id, { status: "done", doneAt: todayStr() }),
+    wait: (id) => setTask(id, { status: "backlog", todayDate: null }),
+    drop: (id) => setTask(id, { status: "dropped" }),
+    defer: (id) => setTask(id, { status: "backlog", todayDate: null }),
+  };
+
+  const addGoal = (area, title) => {
+    if (!title.trim()) return;
+    patch((s) => { s.goals.push({ id: uid(), area, title: title.trim(), archived: false }); return s; });
+  };
+  const archiveGoal = (id) =>
+    patch((s) => { const g = s.goals.find((x) => x.id === id); if (g) g.archived = true; return s; });
+
+  /* --- kütüphane eylemleri --- */
+  const addLib = (title, type) => {
+    if (!title.trim()) return;
+    patch((s) => {
+      const nextCount = s.library.filter((i) => i.status === "next").length;
+      s.library.push({ id: uid(), title: title.trim(), type, status: nextCount < 3 ? "next" : "queue", createdAt: todayStr() });
+      return s;
+    });
+  };
+  const libSet = (id, status) =>
+    patch((s) => { const i = s.library.find((x) => x.id === id); if (i) i.status = status; return s; });
+  const libRemove = (id) => patch((s) => { s.library = s.library.filter((x) => x.id !== id); return s; });
+
+  /* --- türetilmiş veriler --- */
+  const derived = useMemo(() => {
+    if (!state) return null;
+    const t = todayStr();
+    const active = state.tasks.filter((x) => x.status !== "dropped");
+    const todayTasks = active.filter((x) => (x.status === "today" || x.status === "doing") && x.todayDate === t);
+    const doneToday = active.filter((x) => x.status === "done" && x.doneAt === t);
+    const load = todayTasks.reduce((a, x) => a + x.effort, 0);
+    const heaviest = [...todayTasks].sort((a, b) => b.effort - a.effort)[0] || null;
+    const stale = active.filter(
+      (x) => x.status === "doing" && x.todayDate !== t
+    ).concat(
+      active.filter((x) => x.status === "today" && x.todayDate && x.todayDate < t)
+    ).sort((a, b) => daysSince(b.updatedAt) - daysSince(a.updatedAt));
+    return { todayTasks, doneToday, load, heaviest, stale };
+  }, [state]);
+
+  if (!state || !derived) {
+    return <div className="rt-loading">Rota hazırlanıyor…</div>;
+  }
+
+  const dateLabel = new Date().toLocaleDateString("tr-TR", {
+    weekday: "long", day: "numeric", month: "long",
+  });
+
+  /* ================= Görünümler ================= */
+
+  const goalById = (id) => state.goals.find((g) => g.id === id && !g.archived);
+
+  const goalProgress = (goalId) => {
+    const ts = state.tasks.filter((x) => x.goalId === goalId && x.status !== "dropped");
+    const done = ts.filter((x) => x.status === "done").length;
+    return { done, total: ts.length };
+  };
+
+  /* --- BUGÜN --- */
+  function TodayView() {
+    const [text, setText] = useState("");
+    const [effort, setEffort] = useState(2);
+    const [goalSel, setGoalSel] = useState("");
+
+    const submit = () => {
+      if (!text.trim()) return;
+      const g = goalById(goalSel);
+      addTask(text, { goalId: g ? g.id : null, area: g ? g.area : "kisisel", effort, toToday: true });
+      setText("");
+    };
+
+    // hedefe göre grupla
+    const groups = [];
+    const free = [];
+    for (const gid of [...new Set(derived.todayTasks.map((x) => x.goalId))]) {
+      const g = gid ? goalById(gid) : null;
+      const items = derived.todayTasks.filter((x) => x.goalId === gid);
+      if (g) groups.push({ goal: g, items });
+      else free.push(...items);
+    }
+    groups.sort((a, b) => AREA_ORDER.indexOf(a.goal.area) - AREA_ORDER.indexOf(b.goal.area));
+
+    return (
+      <div>
+        <div className="rt-quickadd">
+          <input
+            className="rt-input"
+            placeholder="Bugüne bir adım ekle…"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && submit()}
+          />
+          <div className="rt-quickadd-row">
+            <select className="rt-select" value={goalSel} onChange={(e) => setGoalSel(e.target.value)}>
+              <option value="">Hedefsiz (serbest iş)</option>
+              {AREA_ORDER.map((a) => (
+                <optgroup key={a} label={AREAS[a].label}>
+                  {state.goals.filter((g) => g.area === a && !g.archived).map((g) => (
+                    <option key={g.id} value={g.id}>{g.title}</option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <select className="rt-select rt-select-sm" value={effort} onChange={(e) => setEffort(+e.target.value)}>
+              {[1, 2, 3].map((n) => <option key={n} value={n}>{EFFORTS[n].label} ({n}p)</option>)}
+            </select>
+            <button className="rt-btn rt-btn-primary" onClick={submit}>Ekle</button>
+          </div>
+        </div>
+
+        {derived.todayTasks.length === 0 && derived.doneToday.length === 0 && (
+          <div className="rt-empty">
+            Bugün henüz boş.<br />
+            <span className="rt-empty-sub">Rota sekmesinden bir hedefin adımını “bugüne al” — ya da yukarıdan hızlıca ekle.</span>
+          </div>
+        )}
+
+        {groups.map(({ goal, items }) => (
+          <div className="rt-thread" key={goal.id} style={{ "--spine": AREAS[goal.area].color }}>
+            <div className="rt-thread-head">
+              <AreaDot area={goal.area} />
+              <span className="rt-thread-goal">{goal.title}</span>
+              <span className="rt-thread-progress">
+                {goalProgress(goal.id).done}/{goalProgress(goal.id).total} adım
+              </span>
+            </div>
+            {items.map((t) => <TaskRow key={t.id} task={t} />)}
+          </div>
+        ))}
+
+        {free.length > 0 && (
+          <div className="rt-thread rt-thread-free" style={{ "--spine": "#9AA6A0" }}>
+            <div className="rt-thread-head">
+              <span className="rt-thread-goal rt-muted">Serbest işler</span>
+            </div>
+            {free.map((t) => <TaskRow key={t.id} task={t} />)}
+          </div>
+        )}
+
+        {derived.doneToday.length > 0 && (
+          <div className="rt-doneblock">
+            <button className="rt-linkbtn" onClick={() => setShowDone((v) => !v)}>
+              {showDone ? "▾" : "▸"} Bugün bitenler ({derived.doneToday.length})
+            </button>
+            {showDone && derived.doneToday.map((t) => (
+              <div key={t.id} className="rt-task rt-task-done">
+                <span className="rt-check rt-check-on">✓</span>
+                <span className="rt-task-title">{t.title}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function TaskRow({ task }) {
+    const carried = task.todayDate && task.todayDate < todayStr();
+    return (
+      <div className="rt-task">
+        <button className="rt-check" title="Bitti" onClick={() => act.done(task.id)} />
+        <div className="rt-task-body">
+          <span className="rt-task-title">{task.title}</span>
+          <span className="rt-task-meta">
+            <EffortChip effort={task.effort} />
+            {task.status === "doing" && <span className="rt-badge rt-badge-doing">başladın</span>}
+            {carried && <span className="rt-badge rt-badge-stale">{daysSince(task.todayDate)} gündür listede</span>}
+          </span>
+        </div>
+        <div className="rt-task-actions">
+          {task.status !== "doing" && (
+            <button className="rt-icon" title="Başladım" onClick={() => act.start(task.id)}>▶</button>
+          )}
+          <button className="rt-icon" title="Beklet (rotaya geri)" onClick={() => act.wait(task.id)}>↩</button>
+          <button className="rt-icon rt-icon-drop" title="Bırak" onClick={() => act.drop(task.id)}>✕</button>
+        </div>
+      </div>
+    );
+  }
+
+  /* --- ROTA (HEDEFLER) --- */
+  function GoalsView() {
+    return (
+      <div>
+        <p className="rt-intro">
+          Büyük resim burada. Her hedefin altına küçük adımlar ekle, günü buradan besle.
+        </p>
+        {AREA_ORDER.map((a) => <AreaSection key={a} area={a} />)}
+      </div>
+    );
+  }
+
+  function AreaSection({ area }) {
+    const [title, setTitle] = useState("");
+    const goals = state.goals.filter((g) => g.area === area && !g.archived);
+    return (
+      <div className="rt-area" style={{ "--area": AREAS[area].color, "--areasoft": AREAS[area].soft }}>
+        <div className="rt-area-head">
+          <AreaDot area={area} size={10} />
+          <h3>{AREAS[area].label}</h3>
+        </div>
+        {goals.length === 0 && (
+          <div className="rt-empty-sm">Bu alanda henüz hedef yok.</div>
+        )}
+        {goals.map((g) => <GoalCard key={g.id} goal={g} />)}
+        <div className="rt-addrow">
+          <input
+            className="rt-input"
+            placeholder={AREAS[area].label + " için yeni hedef…"}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { addGoal(area, title); setTitle(""); } }}
+          />
+          <button className="rt-btn" onClick={() => { addGoal(area, title); setTitle(""); }}>+ Hedef</button>
+        </div>
+      </div>
+    );
+  }
+
+  function GoalCard({ goal }) {
+    const [step, setStep] = useState("");
+    const [stepEffort, setStepEffort] = useState(2);
+    const open = expandedGoal === goal.id;
+    const { done, total } = goalProgress(goal.id);
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const steps = state.tasks.filter((x) => x.goalId === goal.id && x.status !== "dropped");
+
+    return (
+      <div className="rt-goal">
+        <button className="rt-goal-head" onClick={() => setExpandedGoal(open ? null : goal.id)}>
+          <span className="rt-goal-title">{goal.title}</span>
+          <span className="rt-goal-frac">{done}/{total}</span>
+        </button>
+        <div className="rt-progress"><div className="rt-progress-fill" style={{ width: pct + "%" }} /></div>
+        {open && (
+          <div className="rt-goal-body">
+            {steps.length === 0 && <div className="rt-empty-sm">Henüz adım yok. İlk küçük adımı yaz — ne kadar küçük, o kadar iyi.</div>}
+            {steps.map((t) => (
+              <div key={t.id} className={"rt-step" + (t.status === "done" ? " rt-step-done" : "")}>
+                <button
+                  className={"rt-check" + (t.status === "done" ? " rt-check-on" : "")}
+                  onClick={() => t.status === "done" ? act.wait(t.id) : act.done(t.id)}
+                >{t.status === "done" ? "✓" : ""}</button>
+                <span className="rt-task-title">{t.title}</span>
+                <EffortChip effort={t.effort} />
+                {t.status === "backlog" && (
+                  <button className="rt-btn rt-btn-xs" onClick={() => act.toToday(t.id)}>Bugüne al</button>
+                )}
+                {(t.status === "today" || t.status === "doing") && (
+                  <span className="rt-badge rt-badge-doing">bugünde</span>
+                )}
+              </div>
+            ))}
+            <div className="rt-addrow">
+              <input
+                className="rt-input"
+                placeholder="Yeni adım…"
+                value={step}
+                onChange={(e) => setStep(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { addTask(step, { goalId: goal.id, area: goal.area, effort: stepEffort }); setStep(""); } }}
+              />
+              <select className="rt-select rt-select-sm" value={stepEffort} onChange={(e) => setStepEffort(+e.target.value)}>
+                {[1, 2, 3].map((n) => <option key={n} value={n}>{EFFORTS[n].label}</option>)}
+              </select>
+              <button className="rt-btn" onClick={() => { addTask(step, { goalId: goal.id, area: goal.area, effort: stepEffort }); setStep(""); }}>+</button>
+            </div>
+            <button className="rt-linkbtn rt-danger" onClick={() => archiveGoal(goal.id)}>Hedefi arşivle</button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  /* --- YARIDA --- */
+  function StaleView() {
+    return (
+      <div>
+        <p className="rt-intro">
+          Başlayıp bıraktıkların burada birikir. Üç seçeneğin var: bitir, beklet ya da bilinçli bırak.
+          <br /><span className="rt-muted">Bırakmak da bir karardır — kafanda taşımaktan iyidir.</span>
+        </p>
+        {derived.stale.length === 0 && (
+          <div className="rt-empty">Yarıda kalan bir şey yok. Zihnin temiz. 🌿</div>
+        )}
+        {derived.stale.map((t) => {
+          const g = t.goalId ? goalById(t.goalId) : null;
+          return (
+            <div key={t.id} className="rt-stalecard">
+              <div className="rt-stalecard-top">
+                <AreaDot area={t.area} />
+                <span className="rt-task-title">{t.title}</span>
+                <span className="rt-badge rt-badge-stale">{daysSince(t.updatedAt)} gündür duruyor</span>
+              </div>
+              {g && <div className="rt-stalecard-goal">→ {g.title}</div>}
+              <div className="rt-stalecard-actions">
+                <button className="rt-btn rt-btn-primary rt-btn-xs" onClick={() => { act.start(t.id); setTab("bugun"); }}>Bugün bitir</button>
+                <button className="rt-btn rt-btn-xs" onClick={() => act.wait(t.id)}>Beklet</button>
+                <button className="rt-btn rt-btn-xs rt-btn-ghostdrop" onClick={() => act.drop(t.id)}>Bırak</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  /* --- KÜTÜPHANE --- */
+  function LibraryView() {
+    const [title, setTitle] = useState("");
+    const [type, setType] = useState("kitap");
+    const next = state.library.filter((i) => i.status === "next");
+    const queue = state.library.filter((i) => i.status === "queue");
+    const doneLib = state.library.filter((i) => i.status === "done");
+
+    return (
+      <div>
+        <p className="rt-intro">
+          Kaydettiğin her şey buraya — ama aynı anda sadece <strong>3 içerik</strong> “sırada” olabilir.
+          Gerisi kuyrukta sabırla bekler. Kaybolmak yok.
+        </p>
+        <div className="rt-addrow">
+          <input
+            className="rt-input"
+            placeholder="Kitap, video, makale ekle…"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { addLib(title, type); setTitle(""); } }}
+          />
+          <select className="rt-select rt-select-sm" value={type} onChange={(e) => setType(e.target.value)}>
+            {Object.entries(LIB_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <button className="rt-btn" onClick={() => { addLib(title, type); setTitle(""); }}>+</button>
+        </div>
+
+        <h4 className="rt-subhead">Sıradaki {next.length}/3</h4>
+        {next.length === 0 && <div className="rt-empty-sm">Sırada bir şey yok. Kuyruktan bir tane yukarı al.</div>}
+        {next.map((i) => (
+          <div key={i.id} className="rt-libcard rt-libcard-next">
+            <span className="rt-lib-type">{LIB_TYPES[i.type].split(" ")[0]}</span>
+            <span className="rt-task-title">{i.title}</span>
+            <div className="rt-task-actions">
+              <button className="rt-btn rt-btn-xs rt-btn-primary" onClick={() => libSet(i.id, "done")}>Bitti</button>
+              <button className="rt-icon" title="Kuyruğa geri" onClick={() => libSet(i.id, "queue")}>↓</button>
+            </div>
+          </div>
+        ))}
+
+        <h4 className="rt-subhead">Kuyruk ({queue.length})</h4>
+        {queue.length === 0 && <div className="rt-empty-sm">Kuyruk boş.</div>}
+        {queue.map((i) => (
+          <div key={i.id} className="rt-libcard">
+            <span className="rt-lib-type">{LIB_TYPES[i.type].split(" ")[0]}</span>
+            <span className="rt-task-title">{i.title}</span>
+            <div className="rt-task-actions">
+              <button
+                className="rt-icon" title={next.length >= 3 ? "Sırada yer yok (3/3)" : "Sıraya al"}
+                disabled={next.length >= 3}
+                onClick={() => libSet(i.id, "next")}
+              >↑</button>
+              <button className="rt-icon rt-icon-drop" title="Sil" onClick={() => libRemove(i.id)}>✕</button>
+            </div>
+          </div>
+        ))}
+
+        {doneLib.length > 0 && (
+          <div className="rt-libdone">Bitirdiklerin: {doneLib.length} içerik 🎉</div>
+        )}
+      </div>
+    );
+  }
+
+  /* ================= Kabuk ================= */
+
+  const tabs = [
+    { id: "bugun", label: "Bugün" },
+    { id: "rota", label: "Rota" },
+    { id: "yarida", label: "Yarıda", badge: derived.stale.length || null },
+    { id: "kutuphane", label: "Kütüphane" },
+  ];
+
+  return (
+    <div className="rt-app">
+      <style>{CSS}</style>
+      <header className="rt-header">
+        <div className="rt-header-row">
+          <div>
+            <div className="rt-logo">Rota</div>
+            <div className="rt-tagline">Büyük resimden bugüne</div>
+          </div>
+          <div className="rt-date">{dateLabel}</div>
+        </div>
+        <LoadMeter
+          load={derived.load}
+          capacity={state.capacity}
+          heaviest={derived.heaviest}
+          onDefer={(id) => act.defer(id)}
+        />
+      </header>
+
+      <nav className="rt-tabs">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            className={"rt-tab" + (tab === t.id ? " rt-tab-on" : "")}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+            {t.badge ? <span className="rt-tab-badge">{t.badge}</span> : null}
+          </button>
+        ))}
+      </nav>
+
+      <div className="rt-backupbar">
+        <button className="rt-linkbtn rt-backup-link" onClick={exportData}>
+          ⬇ Verilerimi yedekle
+        </button>
+        <label className="rt-linkbtn rt-backup-link rt-backup-import">
+          ⬆ Yedekten geri yükle
+          <input
+            type="file"
+            accept="application/json"
+            className="rt-hidden-file"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f && confirm("Geri yükleme mevcut verilerin üzerine yazar. Devam edilsin mi?")) {
+                importData(f);
+              }
+              e.target.value = "";
+            }}
+          />
+        </label>
+      </div>
+
+      <main className="rt-main">
+        {tab === "bugun" && <TodayView />}
+        {tab === "rota" && <GoalsView />}
+        {tab === "yarida" && <StaleView />}
+        {tab === "kutuphane" && <LibraryView />}
+      </main>
+    </div>
+  );
+}
+
+/* ================= Stil ================= */
+
+const CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Manrope:wght@400;500;600;700;800&display=swap');
+
+.rt-app {
+  --bg: #F2F4EF; --card: #FFFFFF; --ink: #22302B; --muted: #6B7A72;
+  --line: #DDE4DB; --primary: #1E5C4F; --danger: #B4552D;
+  min-height: 100vh; background: var(--bg); color: var(--ink);
+  font-family: 'Manrope', system-ui, sans-serif; font-size: 15px;
+  max-width: 680px; margin: 0 auto; padding: 20px 16px 60px;
+}
+.rt-loading { padding: 60px 20px; text-align: center; color: #6B7A72; font-family: system-ui; }
+
+.rt-header-row { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 14px; }
+.rt-logo { font-family: 'Bricolage Grotesque', serif; font-weight: 800; font-size: 32px; letter-spacing: -0.5px; line-height: 1; }
+.rt-tagline { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.rt-date { color: var(--muted); font-size: 13px; text-align: right; text-transform: capitalize; }
+
+.rt-meter { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+.rt-meter-top { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 7px; }
+.rt-meter-label { font-weight: 700; letter-spacing: 0.2px; }
+.rt-meter-num { font-weight: 700; }
+.rt-tone-calm, .rt-tone-mid { color: var(--primary); }
+.rt-tone-full { color: #A5761E; }
+.rt-tone-over { color: var(--danger); }
+.rt-meter-bar { height: 8px; background: #E9EDE6; border-radius: 99px; overflow: hidden; }
+.rt-meter-fill { height: 100%; border-radius: 99px; transition: width .3s ease; }
+.rt-fill-calm, .rt-fill-mid { background: var(--primary); }
+.rt-fill-full { background: #C99A2E; }
+.rt-fill-over { background: var(--danger); }
+.rt-meter-msg { font-size: 12.5px; color: var(--muted); margin-top: 7px; }
+.rt-defer-suggest { margin-top: 8px; width: 100%; text-align: left; background: #FBEFE7; border: 1px dashed var(--danger); color: var(--danger); border-radius: 10px; padding: 8px 10px; font-size: 12.5px; font-weight: 600; cursor: pointer; font-family: inherit; }
+
+.rt-tabs { display: flex; gap: 6px; margin: 16px 0 10px; overflow-x: auto; }
+.rt-tab { flex: 1; white-space: nowrap; padding: 9px 10px; border-radius: 99px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font-family: inherit; font-weight: 700; font-size: 13.5px; cursor: pointer; display: flex; justify-content: center; align-items: center; gap: 6px; }
+.rt-tab-on { background: var(--ink); color: #fff; border-color: var(--ink); }
+.rt-tab-badge { background: var(--danger); color: #fff; border-radius: 99px; font-size: 11px; padding: 1px 7px; }
+
+.rt-backupbar { display: flex; justify-content: center; gap: 18px; margin-bottom: 14px; }
+.rt-backup-link { font-size: 12px; color: var(--muted); padding: 4px 2px; }
+.rt-backup-link:hover { color: var(--primary); }
+.rt-backup-import { position: relative; cursor: pointer; }
+.rt-hidden-file { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+
+.rt-main { display: flex; flex-direction: column; }
+.rt-intro { color: var(--muted); font-size: 13.5px; line-height: 1.55; margin: 2px 2px 16px; }
+.rt-muted { color: var(--muted); }
+
+.rt-quickadd { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px; margin-bottom: 18px; }
+.rt-quickadd-row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.rt-input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; font-family: inherit; font-size: 14px; background: #FAFBF8; color: var(--ink); }
+.rt-input:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+.rt-select { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-family: inherit; font-size: 13px; background: #FAFBF8; color: var(--ink); flex: 1; min-width: 0; }
+.rt-select-sm { flex: 0 1 auto; }
+.rt-btn { border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 10px; padding: 8px 14px; font-family: inherit; font-weight: 700; font-size: 13px; cursor: pointer; }
+.rt-btn:focus-visible, .rt-tab:focus-visible, .rt-icon:focus-visible, .rt-check:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.rt-btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.rt-btn-xs { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+.rt-btn-ghostdrop { color: var(--danger); border-color: #EAD3C6; }
+.rt-linkbtn { background: none; border: none; color: var(--muted); font-family: inherit; font-size: 13px; font-weight: 700; cursor: pointer; padding: 6px 2px; text-align: left; }
+.rt-danger { color: var(--danger); }
+
+.rt-thread { position: relative; padding-left: 18px; margin-bottom: 20px; }
+.rt-thread::before { content: ""; position: absolute; left: 4px; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: var(--spine); }
+.rt-thread-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.rt-thread-goal { font-family: 'Bricolage Grotesque', serif; font-weight: 700; font-size: 16px; }
+.rt-thread-progress { margin-left: auto; font-size: 12px; color: var(--muted); font-weight: 600; }
+
+.rt-task { display: flex; align-items: center; gap: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+.rt-task-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.rt-task-title { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.rt-task-meta { display: flex; align-items: center; gap: 8px; }
+.rt-task-done .rt-task-title { text-decoration: line-through; color: var(--muted); }
+.rt-task-actions { display: flex; gap: 4px; align-items: center; }
+.rt-check { width: 24px; height: 24px; min-width: 24px; border-radius: 50%; border: 2px solid var(--line); background: #fff; cursor: pointer; color: #fff; font-size: 13px; line-height: 1; display: flex; align-items: center; justify-content: center; }
+.rt-check:hover { border-color: var(--primary); }
+.rt-check-on { background: var(--primary); border-color: var(--primary); }
+.rt-icon { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 13px; padding: 5px 6px; border-radius: 7px; }
+.rt-icon:hover { background: #EFF2EC; }
+.rt-icon:disabled { opacity: .35; cursor: not-allowed; }
+.rt-icon-drop:hover { color: var(--danger); background: #FBEFE7; }
+.rt-effort { font-size: 9px; letter-spacing: 2px; color: var(--muted); }
+.rt-badge { font-size: 11px; font-weight: 700; border-radius: 99px; padding: 2px 8px; }
+.rt-badge-doing { background: #E3F1F0; color: #0E7C7B; }
+.rt-badge-stale { background: #FBEFE7; color: var(--danger); }
+
+.rt-doneblock { margin-top: 10px; }
+
+.rt-empty { text-align: center; color: var(--muted); background: var(--card); border: 1px dashed var(--line); border-radius: 14px; padding: 28px 18px; font-weight: 600; line-height: 1.6; }
+.rt-empty-sub { font-weight: 500; font-size: 13px; }
+.rt-empty-sm { color: var(--muted); font-size: 13px; padding: 6px 2px 10px; }
+
+.rt-area { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--area); border-radius: 14px; padding: 14px; margin-bottom: 16px; }
+.rt-area-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.rt-area-head h3 { font-family: 'Bricolage Grotesque', serif; font-size: 18px; font-weight: 700; margin: 0; }
+.rt-addrow { display: flex; gap: 8px; margin-top: 10px; }
+
+.rt-goal { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; background: #FCFDFB; }
+.rt-goal-head { display: flex; justify-content: space-between; align-items: center; width: 100%; background: none; border: none; cursor: pointer; font-family: inherit; color: var(--ink); padding: 0; }
+.rt-goal-title { font-weight: 700; font-size: 14.5px; text-align: left; }
+.rt-goal-frac { color: var(--muted); font-size: 12px; font-weight: 700; }
+.rt-progress { height: 6px; background: #E9EDE6; border-radius: 99px; margin-top: 8px; overflow: hidden; }
+.rt-progress-fill { height: 100%; background: var(--area); border-radius: 99px; transition: width .3s ease; }
+.rt-goal-body { margin-top: 10px; }
+.rt-step { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+.rt-step .rt-task-title { flex: 1; }
+.rt-step-done .rt-task-title { text-decoration: line-through; color: var(--muted); }
+
+.rt-stalecard { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+.rt-stalecard-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rt-stalecard-top .rt-task-title { flex: 1; }
+.rt-stalecard-goal { color: var(--muted); font-size: 12.5px; margin: 4px 0 0 16px; }
+.rt-stalecard-actions { display: flex; gap: 8px; margin-top: 10px; }
+
+.rt-subhead { font-family: 'Bricolage Grotesque', serif; font-size: 15px; margin: 18px 2px 8px; }
+.rt-libcard { display: flex; align-items: center; gap: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+.rt-libcard-next { border-color: var(--primary); }
+.rt-libcard .rt-task-title { flex: 1; }
+.rt-lib-type { font-size: 15px; }
+.rt-libdone { color: var(--muted); font-size: 13px; margin-top: 14px; text-align: center; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rt-meter-fill, .rt-progress-fill { transition: none; }
+}
+@media (max-width: 440px) {
+  .rt-app { padding: 14px 10px 50px; }
+  .rt-logo { font-size: 26px; }
+  .rt-date { font-size: 11.5px; }
+}
+`;
+
+const rootEl = document.getElementById("root");
+ReactDOM.createRoot(rootEl).render(<Rota />);
+</script>
+</body>
+</html>
